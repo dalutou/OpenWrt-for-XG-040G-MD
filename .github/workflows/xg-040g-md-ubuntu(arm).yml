@@ -66,9 +66,33 @@ jobs:
         run: |
           git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" openwrt
           cd patch
-          [ -d "uboot-airoha" ] && cp -f uboot-airoha/*.patch ../openwrt/package/boot/uboot-airoha/patches/
+          # An "[ -d x ] && cp" list exits 1 when the test fails, which aborts the whole
+          # step under the default "bash -e"; an empty directory also breaks the glob.
+          if [ ! -d "uboot-airoha" ] || ! ls uboot-airoha/*.patch >/dev/null 2>&1; then
+            echo "No patch/uboot-airoha/*.patch present, skipping U-Boot patches"
+          elif [ ! -d "../openwrt/package/boot/uboot-airoha/patches" ]; then
+            echo "❌ package/boot/uboot-airoha/patches not found in $REPO_BRANCH, cannot apply patches"
+            exit 1
+          else
+            cp -fv uboot-airoha/*.patch ../openwrt/package/boot/uboot-airoha/patches/
+          fi
           # [ -e airoha/an7581.mk ] && cp -f airoha/an7581.mk ../openwrt/target/linux/airoha/image/an7581.mk
           # [ -d "airoha/patches-6.18" ] && cp -f airoha/patches-6.12/*.patch ../openwrt/target/linux/airoha/patches-6.18/
+
+      # Must come after the clone: git clone refuses a non-empty openwrt/ directory.
+      # Only dl/ and the compiler cache are cached - build_dir/staging_dir are gigabytes
+      # and go stale across configs. The ccache location is chosen by OpenWrt, so both
+      # candidates are cached and the compile step logs which one is actually used.
+      - name: Restore build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+            openwrt/staging_dir/*/ccache
+          key: ${{ runner.arch }}-${{ hashFiles(env.CONFIG_FILE, 'feeds.conf.default-main', 'patch/uboot-airoha/*.patch') }}
+          restore-keys: |
+            ${{ runner.arch }}-
 
       - name: Update & Install feeds
         working-directory: ./openwrt
@@ -115,14 +139,60 @@ jobs:
         run: |
           cp -fv "${CONFIG_FILE}" openwrt/.config
           cd openwrt && make defconfig
-          [ -e .config ] && cp .config defconfig-final.config
+          cp -v .config defconfig-final.config
+
+          # One instant feeding the artifact name, the release tag and the release notes:
+          # separate date calls in later steps can land a minute apart.
+          STAMP=$(date +"%Y%m%d%H%M")
+          {
+            echo "FILE_DATE=_${STAMP}"
+            echo "RELEASE_TAG=${STAMP:0:4}.${STAMP:4:2}.${STAMP:6:2}-${STAMP:8:4}"
+            echo "BUILD_TIME=$(date +"%Y-%m-%d %H:%M")"
+          } >> $GITHUB_ENV
+
+          # Device name, with a fallback so the firmware artifact never silently loses it.
+          DEVICE_NAME=$(grep -o 'CONFIG_TARGET.*DEVICE_[^=]*=y' .config | head -1 | \
+            sed -e 's/.*DEVICE_\(.*\)=y/\1/' -e 's/[^A-Za-z0-9._-]/_/g')
+          if [[ -n "$DEVICE_NAME" ]]; then
+            echo "DEVICE_NAME=_${DEVICE_NAME}" >> $GITHUB_ENV
+          else
+            echo "::warning::no CONFIG_TARGET_*DEVICE_*=y found in .config, artifact name uses _unknown"
+            echo "DEVICE_NAME=_unknown" >> $GITHUB_ENV
+          fi
+
+          # make defconfig drops selections it cannot satisfy and the build still
+          # succeeds without them, so report them instead of shipping a smaller image.
+          grep -E '^CONFIG_(PACKAGE|DEFAULT)_[A-Za-z0-9_.-]+=(y|m)$' "../${CONFIG_FILE}" | \
+            cut -d= -f1 | sort -u > /tmp/wanted || true
+          grep -E '^CONFIG_(PACKAGE|DEFAULT)_[A-Za-z0-9_.-]+=(y|m)' .config | \
+            cut -d= -f1 | sort -u > /tmp/resolved || true
+          if [[ ! -s /tmp/wanted ]]; then
+            echo "::warning::no CONFIG_PACKAGE_/CONFIG_DEFAULT_ selections found in ${CONFIG_FILE}, drop check skipped"
+          elif [[ ! -s /tmp/resolved ]]; then
+            echo "::warning::.config lists no package selections after defconfig, drop check skipped"
+          else
+            DROPPED=$(comm -23 /tmp/wanted /tmp/resolved)
+            if [[ -n "$DROPPED" ]]; then
+              echo "::warning::make defconfig dropped $(printf '%s\n' "$DROPPED" | wc -l | tr -d ' ') selection(s)"
+              printf '%s\n' "$DROPPED"
+            else
+              echo "All package selections in ${CONFIG_FILE} survived defconfig"
+            fi
+          fi
+
+          if grep -q '^CONFIG_CCACHE=y' .config; then
+            echo "ccache: enabled"
+          else
+            echo "::warning::CONFIG_CCACHE is not set after defconfig, the ccache entry will stay empty"
+          fi
 
       - name: Upload build config files
         uses: actions/upload-artifact@v6
         with:
           name: build-config
+          if-no-files-found: error
           path: |
-            config/xg-040g-md.config
+            ${{ env.CONFIG_FILE }}
             openwrt/defconfig-final.config
             openwrt/feeds.conf.default
 
@@ -142,18 +212,24 @@ jobs:
           else
             make -j$(nproc)
           fi
-          DEVICE_NAME=$(grep -o 'CONFIG_TARGET.*DEVICE_[^=]*=y' .config | head -1 | sed 's/.*DEVICE_\(.*\)=y/\1/')
-          if [[ -n "$DEVICE_NAME" ]]; then
-            echo "DEVICE_NAME=_${DEVICE_NAME}" >> $GITHUB_ENV
-          fi
-          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+          # Which cached directory ccache actually used, so the unused candidate can be
+          # dropped from the Restore build cache step later.
+          echo "Cache usage after build:"
+          du -sh dl .ccache staging_dir/*/ccache 2>/dev/null || true
           echo "status=success" >> $GITHUB_OUTPUT
 
+      # Not gated on UPLOAD_FIRMWARE on purpose: the release step below only checks
+      # UPLOAD_RELEASE and reads $FIRMWARE, so skipping this left FIRMWARE empty and
+      # turned its glob into "/*".
       - name: Prepare firmware artifacts path
         id: organize
-        if: env.UPLOAD_FIRMWARE == 'true'
         run: |
-          cd openwrt/bin/targets/*/*
+          FIRMWARE_DIR="$(ls -d openwrt/bin/targets/*/*/ 2>/dev/null | head -1)"
+          if [[ -z "$FIRMWARE_DIR" ]]; then
+            echo "❌ no firmware directory under openwrt/bin/targets"
+            exit 1
+          fi
+          cd "$FIRMWARE_DIR"
           rm -rf packages
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
 
@@ -163,17 +239,16 @@ jobs:
         with:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
           path: ${{ env.FIRMWARE }}/*
+          if-no-files-found: error
 
-      - name: Generate release tag and notes
-        id: tag
+      - name: Generate release notes
         if: env.UPLOAD_RELEASE == 'true'
         run: |
-          echo "release_tag=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_OUTPUT
           cat <<EOF > release.txt
           🚀 OpenWrt firmware for XG-040G-MD
           ----------------------
           设备型号: XG-040G-MD
-          构建时间: $(date +"%Y-%m-%d %H:%M")
+          构建时间: ${{ env.BUILD_TIME }}
           内核版本: 6.18.X
           源码仓库: $REPO_URL
           分支: $REPO_BRANCH
@@ -183,7 +258,7 @@ jobs:
         uses: ncipollo/release-action@v1
         if: env.UPLOAD_RELEASE == 'true'
         with:
-          tag: ${{ steps.tag.outputs.release_tag }}
+          tag: ${{ env.RELEASE_TAG }}
           bodyFile: release.txt
           artifacts: |
             ${{ env.FIRMWARE }}/*
