@@ -13,6 +13,13 @@ on:
         default: false
         type: boolean
 
+# One build at a time. Two concurrent runs share the same cache keys and overwrite each
+# other's entries, and two "make -j4" builds on one 4-core ARM runner only slow each
+# other down. Queued rather than cancelled so a finished 55-minute build is not lost.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 env:
   CONFIG_FILE: "config/xg-040g-md-ubi.config"
   # REPO_URL: https://github.com/immortalwrt/immortalwrt.git
@@ -71,19 +78,29 @@ jobs:
           # [ -d "airoha/patches-6.18" ] && cp -f airoha/patches-6.12/*.patch ../openwrt/target/linux/airoha/patches-6.18/
 
       # Must come after the clone: git clone refuses a non-empty openwrt/ directory.
-      # Only dl/ and the compiler cache are cached - build_dir/staging_dir are gigabytes
-      # and go stale across configs. The ccache location is chosen by OpenWrt, so both
-      # candidates are cached and the compile step logs which one is actually used.
-      - name: Restore build cache
-        uses: actions/cache@v4
+      # Two separate entries, because the two caches fail for different reasons: dl/ is
+      # ~1.6GB and nearly config-independent (new tarballs just get added), while the
+      # compiler cache churns on every .config edit. Sharing one key re-downloads 1.6GB
+      # whenever a package is toggled. Distinct prefixes also stop them evicting each
+      # other out of the 10GB repository quota.
+      - name: Restore source downloads
+        uses: actions/cache@v6
         with:
-          path: |
-            openwrt/dl
-            openwrt/.ccache
-            openwrt/staging_dir/*/ccache
-          key: ${{ runner.arch }}-${{ hashFiles(env.CONFIG_FILE, 'feeds.conf.default-main', 'patch/uboot-airoha/*.patch') }}
-          restore-keys: |
-            ${{ runner.arch }}-
+          path: openwrt/dl
+          key: ${{ runner.arch }}-dl-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE) }}
+          restore-keys: ${{ runner.arch }}-dl-
+          save-always: true
+
+      # rules.mk exports CCACHE_DIR to $(TOPDIR)/.ccache unless CONFIG_CCACHE_DIR is set,
+      # so openwrt/.ccache is the one real location - the earlier staging_dir/*/ccache
+      # guess is not written by anything and never contributed to the archive.
+      - name: Restore compiler cache
+        uses: actions/cache@v6
+        with:
+          path: openwrt/.ccache
+          key: ${{ runner.arch }}-ccache-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE, 'patch/**') }}
+          restore-keys: ${{ runner.arch }}-ccache-
+          save-always: true
 
       - name: Update & Install feeds
         working-directory: ./openwrt
@@ -171,10 +188,12 @@ jobs:
             fi
           fi
 
+          # CCACHE is only offered when DEVEL is set (config/Config-devel.in: 'bool
+          # "Use ccache" if DEVEL'), so a missing symbol means the cache is silently off.
           if grep -q '^CONFIG_CCACHE=y' .config; then
             echo "ccache: enabled"
           else
-            echo "::warning::CONFIG_CCACHE is not set after defconfig, the ccache entry will stay empty"
+            echo "::warning::CONFIG_CCACHE is not set after defconfig (needs CONFIG_DEVEL=y), compiler cache stays empty"
           fi
 
       - name: Upload build config files
@@ -203,10 +222,15 @@ jobs:
           else
             make -j$(nproc)
           fi
-          # Which cached directory ccache actually used, so the unused candidate can be
-          # dropped from the Restore build cache step later.
-          echo "Cache usage after build:"
-          du -sh dl .ccache staging_dir/*/ccache 2>/dev/null || true
+          echo "Cache contents after build:"
+          du -sh dl .ccache 2>/dev/null || true
+          # Both the directory and the binary have to be named: rules.mk exports
+          # CCACHE_DIR only into the build itself, and OpenWrt builds ccache into
+          # staging_dir/host/bin - a bare "ccache -s" would describe the wrong cache.
+          echo "ccache stats:"
+          CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -s 2>/dev/null \
+            || CCACHE_DIR="$PWD/.ccache" ccache -s 2>/dev/null \
+            || echo "no ccache binary found - CONFIG_CCACHE was probably dropped by defconfig"
           echo "status=success" >> $GITHUB_OUTPUT
 
       # Not gated on UPLOAD_FIRMWARE on purpose: the release step below only checks
