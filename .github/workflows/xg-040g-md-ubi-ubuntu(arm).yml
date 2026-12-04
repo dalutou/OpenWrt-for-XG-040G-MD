@@ -1,8 +1,9 @@
 name: Build_XG_040G_MD_UBI_UBUNTU_ARM
 
+# actions: write was only needed by delete-workflow-runs; that cleanup now lives in
+# Cleanup_OpenWrt_ARM_Builds.yml, so this job keeps just the scope it actually uses.
 permissions:
   contents: write
-  actions: write
 
 on:
   workflow_dispatch:
@@ -12,10 +13,15 @@ on:
         required: false
         default: false
         type: boolean
+      upload_firmware:
+        description: "Also publish firmware as a workflow artifact"
+        required: false
+        default: false
+        type: boolean
 
 # One build at a time. Two concurrent runs share the same cache keys and overwrite each
-# other's entries, and two "make -j4" builds on one 4-core ARM runner only slow each
-# other down. Queued rather than cancelled so a finished 55-minute build is not lost.
+# other's entries, and two full builds on one 4-core ARM runner only slow each other
+# down. Queued rather than cancelled so a finished 55-minute build is not lost.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -26,13 +32,23 @@ env:
   REPO_URL: https://github.com/openwrt/openwrt.git
   REPO_BRANCH: main
   FEEDS_CONF: feeds.conf.default-main
-  UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: true
+  # TZ alone is enough: every date call that feeds the artifact name and the release tag
+  # honours it, so /etc/localtime does not need rewriting.
   TZ: Asia/Shanghai
 
 jobs:
   build:
     runs-on: ubuntu-26.04-arm
+    # Without this the default is 360 minutes, so a hung build burns ~6 hours of ARM
+    # runner time (billed at a higher rate than x86) before the runner kills it. The
+    # verbose path runs -j1, which legitimately needs much longer than a parallel build.
+    timeout-minutes: ${{ inputs.log_switch && 180 || 90 }}
+    # The default run shell is only "bash -e"; -o pipefail makes a grep that matches
+    # nothing in the middle of a pipeline visible instead of silently succeeding.
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout
@@ -41,48 +57,49 @@ jobs:
       - name: Setup environment dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
-          TZ: ${{ env.TZ }}
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo -E apt-get -qq update
           sudo -E apt-get -qq install build-essential clang flex bison g++ gawk \
           gettext git libncurses-dev libssl-dev zlib1g-dev \
-          python3-dev rsync swig unzip libpython3-dev \
-          file wget squashfs-tools mkbootimg device-tree-compiler
-          sudo apt update
+          python3-dev python3-unidecode rsync swig unzip libpython3-dev \
+          file wget squashfs-tools mkbootimg device-tree-compiler ccache
+          # No second "apt update" here - the one above already refreshed the lists.
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
-          if command -v mkbootimg >/dev/null 2>&1; then
-            echo "mkbootimg found at: $(command -v mkbootimg)"
-          else
-            echo "❌ mkbootimg not found in PATH!"
-          fi
 
-          if [[ -n "$TZ" ]]; then
-            sudo timedatectl set-timezone "$TZ"
-          else
-            echo "TZ is not set, skipping timezone setup."
-          fi
+          # mkbootimg stays installed - it is a real Ubuntu package, so my earlier "never
+          # installed" note was wrong. What was dropped is the check for it: OpenWrt builds
+          # its own host copy under staging_dir/host/bin from tools/android-tools, so a
+          # missing system binary is not a build failure, and the old check printed text
+          # that could never fail the step. To assert it instead:
+          #   command -v mkbootimg || { echo "::error::mkbootimg missing"; exit 1; }
 
-      - name: Ensure Python build tools
-        run: |
-          python3 -m pip install --upgrade pip setuptools wheel
-          python3 -m pip install Unidecode
+          # python3-unidecode ships in universe; only fall back to pip when it is
+          # unavailable. Ubuntu images are PEP 668 externally-managed, so pip needs the
+          # override. "pip install --upgrade pip setuptools wheel" was dropped: nothing
+          # in an OpenWrt build needs it and it costs a download on every run.
+          python3 -c 'import unidecode' >/dev/null 2>&1 || \
+            python3 -m pip install --break-system-packages Unidecode
+
+          # Feeds content tracks upstream master, which no file in this repo can hash,
+          # so the feeds cache gets a date and refreshes at most once a day.
+          echo "CACHE_DATE=$(date +%Y%m%d)" >> $GITHUB_ENV
 
       - name: Clone OpenWrt source code and apply XG-040G-MD patch files
         run: |
           git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" openwrt
-          cd patch
-          # [ -d "uboot-airoha" ] && cp -f uboot-airoha/*.patch ../openwrt/package/boot/uboot-airoha/patches/
-          # [ -e airoha/an7581.mk ] && cp -f airoha/an7581.mk ../openwrt/target/linux/airoha/image/an7581.mk
-          # [ -d "airoha/patches-6.18" ] && cp -f airoha/patches-6.12/*.patch ../openwrt/target/linux/airoha/patches-6.18/
+          # "cd patch" had no live command after it and the copies below are all unused
+          # while upstream carries the device; restore them here if patch/ gets a user
+          # again, along with the patch/** entry in the ccache key.
+          #   cp -f patch/uboot-airoha/*.patch openwrt/package/boot/uboot-airoha/patches/
 
       # Must come after the clone: git clone refuses a non-empty openwrt/ directory.
-      # Two separate entries, because the two caches fail for different reasons: dl/ is
-      # ~1.4GB and nearly config-independent (new tarballs just get added), while the
-      # compiler cache churns on every .config edit. Sharing one key re-downloads 1.4GB
-      # whenever a package is toggled. Distinct prefixes also stop them evicting each
-      # other out of the 10GB repository quota.
+      # Three separate entries, because each invalidates for a different reason: dl/ is
+      # ~1.4GB and nearly config-independent (new tarballs just get added), feeds/ only
+      # goes stale as upstream master moves, and the compiler cache churns on every
+      # .config edit. Sharing one key re-downloads 1.4GB whenever a package is toggled.
+      # Distinct prefixes also stop them evicting each other out of the 10GB quota.
       # Split restore/save rather than save-always, which GitHub deprecated as not
       # working as intended; the save steps sit right after the work they capture.
       - name: Restore source downloads
@@ -90,8 +107,24 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
-          key: ${{ runner.arch }}-dl-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE) }}
+          # CONFIG_FILE deliberately stays out of this key: toggling a package adds or
+          # removes one tarball, but a config-dependent key threw the whole 1.4GB entry
+          # away on every edit, and the churn of near-duplicate entries pushed the ccache
+          # entry out of the repository quota - the one cache worth keeping warm.
+          key: ${{ runner.arch }}-dl-${{ hashFiles(env.FEEDS_CONF) }}
           restore-keys: ${{ runner.arch }}-dl-
+
+      # feeds/ was the only uncached network cost left: scripts/feeds update -a re-clones
+      # openwrt/packages and openwrt/luci (hundreds of MB) on every run. The date suffix
+      # is what lets it refresh at all, since feeds content tracks upstream master and no
+      # file in this repo can hash that.
+      - name: Restore feeds
+        id: restore-feeds
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/feeds
+          key: ${{ runner.arch }}-feeds-${{ hashFiles(env.FEEDS_CONF) }}-${{ env.CACHE_DATE }}
+          restore-keys: ${{ runner.arch }}-feeds-${{ hashFiles(env.FEEDS_CONF) }}-
 
       # rules.mk exports CCACHE_DIR to $(TOPDIR)/.ccache unless CONFIG_CCACHE_DIR is set,
       # so openwrt/.ccache is the one real location - the earlier staging_dir/*/ccache
@@ -101,49 +134,30 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/.ccache
-          key: ${{ runner.arch }}-ccache-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE, 'patch/**') }}
+          # patch/** is out of this key: nothing under patch/ is applied any more (see the
+          # clone step), so it only ever forced a full cache re-save for a no-op change.
+          # Re-add it together with the uboot-airoha copy if that changes.
+          key: ${{ runner.arch }}-ccache-${{ hashFiles(env.FEEDS_CONF, env.CONFIG_FILE) }}
           restore-keys: ${{ runner.arch }}-ccache-
 
       - name: Update & Install feeds
         working-directory: ./openwrt
         run: |
-          if [ -e ../$FEEDS_CONF ]; then
-            cp -f ../$FEEDS_CONF ./feeds.conf.default
+          if [ -e "../$FEEDS_CONF" ]; then
+            cp -f ../"$FEEDS_CONF" ./feeds.conf.default
           fi
           ./scripts/feeds update -a
-          ./scripts/feeds install -a -f
-          # ./scripts/feeds install \
-          #   airoha-en7581-npu-firmware \
-          #   apk \
-          #   dnsmasq \
-          #   dropbear \
-          #   firewall4 \
-          #   fstools \
-          #   ip-full \
-          #   kmod-gpio-button-hotplug \
-          #   kmod-i2c-an7581 \
-          #   kmod-leds-gpio \
-          #   kmod-phy-airoha-en8811h \
-          #   logd \
-          #   mtd \
-          #   netifd \
-          #   odhcp6c \
-          #   odhcpd-ipv6only \
-          #   ppp \
-          #   ppp-mod-pppoe \
-          #   procd \
-          #   uci \
-          #   uclient-fetch \
-          #   uboot-envtools \
-          #   ubi-utils \
-          #   urandom-seed \
-          #   urngd \
-          #   usign \
-          #   umdns \
-          #   luci \
-          #   luci-base \
-          #   luci-mod-admin-full \
-          #   luci-ssl
+          # -f (force-overwrite) is pointless against a fresh clone of feeds/ and silently
+          # clobbers local edits under package/feeds/. The package list belongs in
+          # config/xg-040g-md-ubi.config, so there is no need to mirror it here.
+          ./scripts/feeds install -a
+
+      - name: Save feeds
+        if: ${{ !cancelled() && steps.restore-feeds.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/feeds
+          key: ${{ steps.restore-feeds.outputs.cache-primary-key }}
 
       - name: Copy configuration and defconfig
         run: |
@@ -151,18 +165,21 @@ jobs:
           cd openwrt && make defconfig
           cp -v .config defconfig-final.config
 
-          # One instant feeding the artifact name, the release tag and the release notes:
-          # separate date calls in later steps can land a minute apart.
+          # One instant feeds the artifact name, the release tag and the release notes.
+          # BUILD_TIME used to be a second, independent date call, so the notes could
+          # disagree with the tag by a minute; it is now derived from STAMP.
           STAMP=$(date +"%Y%m%d%H%M")
           {
             echo "FILE_DATE=_${STAMP}"
             echo "RELEASE_TAG=${STAMP:0:4}.${STAMP:4:2}.${STAMP:6:2}-${STAMP:8:4}"
-            echo "BUILD_TIME=$(date +"%Y-%m-%d %H:%M")"
+            echo "BUILD_TIME=${STAMP:0:4}-${STAMP:4:2}-${STAMP:6:2} ${STAMP:8:2}:${STAMP:10:2}"
           } >> $GITHUB_ENV
 
           # Device name, with a fallback so the firmware artifact never silently loses it.
+          # The "|| true" matters: under pipefail a grep that matches nothing would abort
+          # the step and the _unknown fallback below would never run.
           DEVICE_NAME=$(grep -o 'CONFIG_TARGET.*DEVICE_[^=]*=y' .config | head -1 | \
-            sed -e 's/.*DEVICE_\(.*\)=y/\1/' -e 's/[^A-Za-z0-9._-]/_/g')
+            sed -e 's/.*DEVICE_\(.*\)=y/\1/' -e 's/[^A-Za-z0-9._-]/_/g' || true)
           if [[ -n "$DEVICE_NAME" ]]; then
             echo "DEVICE_NAME=_${DEVICE_NAME}" >> $GITHUB_ENV
           else
@@ -211,9 +228,15 @@ jobs:
       - name: Download packages
         working-directory: ./openwrt
         run: |
-          make download -j4 V=s
-          # Remove small incomplete files <1KB
-          find dl -size -1024c -delete
+          # Downloads are network-bound, not CPU-bound, so -j4 left throughput on the
+          # table on a box whose 4 cores are idle here. V=s was dropped too: it prints a
+          # line-by-line trace for every tarball, which is thousands of lines of log per
+          # run and nothing actionable. -k keeps one flaky mirror from aborting the rest;
+          # a missing tarball is retried by the compile step, so it is a warning here.
+          make download -j"$(nproc)" -k || \
+            echo "::warning::make download reported failures - incomplete files pruned below, compile will retry them"
+          # Remove small incomplete files <1KB (-type f so directory mtimes are untouched)
+          find dl -type f -size -1024c -delete
 
       # Saved here rather than at the end of the job: a build that dies 50 minutes later
       # in the compile step still keeps the downloads. !cancelled() lets the save run
@@ -228,12 +251,24 @@ jobs:
 
       - name: Compile OpenWrt firmware
         id: compile
+        env:
+          # Passed through the environment instead of ${{ inputs.log_switch }} inline so
+          # the input value can never be interpolated into the script itself.
+          LOG_SWITCH: ${{ inputs.log_switch }}
         run: |
           cd openwrt
-          if [[ "${{ inputs.log_switch }}" == "true" ]]; then
-            make -j1 V=s
+          # Zero the counters first: .ccache is restored from the cache, so the stats
+          # printed after the build would otherwise be a lifetime total from every run
+          # and say nothing about whether this build actually hit.
+          if [[ -x staging_dir/host/bin/ccache ]]; then
+            CCACHE_DIR="$PWD/.ccache" staging_dir/host/bin/ccache -z >/dev/null 2>&1 || true
+          elif command -v ccache >/dev/null 2>&1; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z >/dev/null 2>&1 || true
+          fi
+          if [[ "$LOG_SWITCH" == "true" ]]; then
+            time make -j1 V=s
           else
-            make -j$(nproc)
+            time make -j"$(nproc)"
           fi
           echo "Cache contents after build:"
           du -sh dl .ccache 2>/dev/null || true
@@ -255,57 +290,104 @@ jobs:
           path: openwrt/.ccache
           key: ${{ steps.restore-ccache.outputs.cache-primary-key }}
 
-      # Not gated on UPLOAD_FIRMWARE on purpose: the release step below only checks
-      # UPLOAD_RELEASE and reads $FIRMWARE, so skipping this left FIRMWARE empty and
-      # turned its glob into "/*".
+      # Never gated on an upload switch: the two steps below both read $PUBLISH_DIR, and
+      # skipping this one used to leave it unset and turn their glob into "/*".
       - name: Prepare firmware artifacts path
         id: organize
         run: |
-          FIRMWARE_DIR="$(ls -d openwrt/bin/targets/*/*/ 2>/dev/null | head -1)"
+          # "|| true" keeps the empty-directory check reachable under pipefail, where a
+          # non-matching ls aborts the step before the helpful error below can print.
+          FIRMWARE_DIR="$(ls -d openwrt/bin/targets/*/*/ 2>/dev/null | head -1 || true)"
           if [[ -z "$FIRMWARE_DIR" ]]; then
             echo "❌ no firmware directory under openwrt/bin/targets"
             exit 1
           fi
           cd "$FIRMWARE_DIR"
           rm -rf packages
-          echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+
+          # One filtered directory of shippable files, so the artifact step and the
+          # release step cannot drift apart on what counts as firmware. The raw target
+          # directory also holds .buildinfo, config.seed and .manifest, which are build
+          # metadata - useful in the config artifact, noise as release assets.
+          # Hardlinks keep this free; cp is the fallback across filesystems.
+          # $PWD, not $FIRMWARE_DIR - the latter is relative and stopped resolving after
+          # the cd above, which made the glob match nothing and silently published 0 files.
+          PUBLISH_DIR="$GITHUB_WORKSPACE/firmware-publish"
+          rm -rf "$PUBLISH_DIR" && mkdir -p "$PUBLISH_DIR"
+          shopt -s nullglob
+          for f in "$PWD"/*; do
+            [[ -f "$f" ]] || continue
+            case "$(basename "$f")" in
+              *.buildinfo|*.manifest|config.seed|*.json) continue ;;
+            esac
+            # hardlink first so nothing is copied twice; cp covers a cross-device tree
+            ln "$f" "$PUBLISH_DIR/" 2>/dev/null || cp "$f" "$PUBLISH_DIR/"
+          done
+          # A build that produced nothing shippable has to fail here. Letting it pass
+          # meant gh later saw an unexpanded glob and errored after a full build, with a
+          # message that pointed at the release step instead of the missing image.
+          if [[ -z "$(ls -A "$PUBLISH_DIR")" ]]; then
+            echo "::error::no firmware files left after excluding build metadata from $PWD"
+            echo "Contents were:"
+            ls -la "$PWD" || true
+            exit 1
+          fi
+          echo "Publishing $(ls -1 "$PUBLISH_DIR" | wc -l | tr -d ' ') file(s):"
+          ls -1 "$PUBLISH_DIR"
+          echo "PUBLISH_DIR=$PUBLISH_DIR" >> $GITHUB_ENV
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v6
-        if: env.UPLOAD_FIRMWARE == 'true'
+        # Opt-in and short-lived: the release carries the same files, so a default-on
+        # artifact copy only doubled upload time and storage. Note that
+        # delete-workflow-runs never reclaimed artifact storage, so retention has to be
+        # set here.
+        if: ${{ inputs.upload_firmware }}
         with:
           name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: ${{ env.FIRMWARE }}/*
+          path: ${{ env.PUBLISH_DIR }}/*
+          retention-days: 14
           if-no-files-found: error
 
       - name: Generate release notes
         if: env.UPLOAD_RELEASE == 'true'
         run: |
+          # Kernel version comes from the build tree rather than a hardcoded "6.18.X",
+          # which stayed truthful only until upstream bumped the kernel.
+          KDIR="$(ls -d openwrt/build_dir/target-*/linux-*/linux-[0-9]* 2>/dev/null | head -1 || true)"
+          KERNEL_VERSION="${KDIR##*/linux-}"
+          [[ -z "$KDIR" || "$KERNEL_VERSION" == "$KDIR" ]] && KERNEL_VERSION="unknown"
+          SOURCE_COMMIT="$(git -C openwrt rev-parse --short HEAD 2>/dev/null || echo unknown)"
+
           cat <<EOF > release.txt
           🚀 OpenWrt firmware for XG-040G-MD (UBI)
           ----------------------
           设备型号: XG-040G-MD
-          构建时间: ${{ env.BUILD_TIME }}
-          内核版本: 6.18.X
-          源码仓库: $REPO_URL
-          分支: $REPO_BRANCH
+          构建时间: ${BUILD_TIME}
+          内核版本: ${KERNEL_VERSION}
+          源码仓库: ${REPO_URL}
+          分支: ${REPO_BRANCH}
+          源码提交: ${SOURCE_COMMIT}
+
+          > main 分支构建，刷入前请确认内核版本与已安装的 U-Boot 匹配。
           EOF
+          cat release.txt
 
       - name: Publish GitHub Release
-        uses: ncipollo/release-action@v1
         if: env.UPLOAD_RELEASE == 'true'
-        with:
-          tag: ${{ env.RELEASE_TAG }}
-          bodyFile: release.txt
-          artifacts: |
-            ${{ env.FIRMWARE }}/*
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Cleanup workflow runs
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          retain_days: 7
-          keep_minimum_runs: 5
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # gh replaces ncipollo/release-action: same result with no third-party action
+          # to trust or pin, and one fewer action download per run.
+          TITLE="XG-040G-MD UBI ${RELEASE_TAG}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # A rerun inside the same minute reuses the tag; upload over rather than fail.
+            echo "Release $RELEASE_TAG already exists, updating assets"
+            gh release upload "$RELEASE_TAG" "$PUBLISH_DIR"/* --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --title "$TITLE" \
+              --notes-file release.txt \
+              "$PUBLISH_DIR"/*
+          fi

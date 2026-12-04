@@ -1,0 +1,120 @@
+name: Cleanup_OpenWrt_ARM_Builds
+
+# Split out of the build workflow. Deleting old runs is housekeeping: as a build step it
+# cost an action download plus API calls on every 55-minute build, and the build job
+# needed actions: write permission purely for that.
+#
+# It also never touched cache storage, which is the quota that actually runs out here
+# (10GB per repository) and the reason the compiler cache kept getting evicted.
+
+permissions:
+  actions: write
+  contents: read
+
+on:
+  schedule:
+    # 19:10 UTC = 03:10 Asia/Shanghai, away from the usual build window.
+    - cron: "10 19 * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      # Only the build workflow's runs are pruned, never this housekeeping workflow.
+      TARGET_WORKFLOW: xg-040g-md-ubi-ubuntu(arm).yml
+      RETAIN_DAYS: 7
+      KEEP_MINIMUM_RUNS: 5
+
+    steps:
+      - name: Delete old workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          WORKFLOW_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows" --paginate \
+            -q ".workflows[] | select(.path == \"github/workflows/$TARGET_WORKFLOW\") | .id" | head -1 || true)"
+          if [[ -z "$WORKFLOW_ID" ]]; then
+            echo "::warning::no workflow found at $TARGET_WORKFLOW, nothing to delete"
+            exit 0
+          fi
+
+          # Completed runs only, newest first, so the "keep at least N" cut falls on the
+          # tail. The list response already carries created_at, so one request is enough -
+          # fetching it per run was an extra API call for every old run in the repo.
+          gh api \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW_ID/runs?per_page=100" --paginate \
+            -q '.workflow_runs[] | select(.status == "completed")
+                 | "\(.id) \(.created_at)"' | sort -r -k2 > /tmp/runs.txt
+
+          COUNT=$(grep -c . /tmp/runs.txt || true)
+          echo "Completed runs: $COUNT"
+          if (( COUNT <= KEEP_MINIMUM_RUNS )); then
+            echo "At or below the minimum of $KEEP_MINIMUM_RUNS, keeping all"
+            exit 0
+          fi
+
+          CUTOFF=$(date -u -d "$RETAIN_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
+          echo "Deleting runs older than $CUTOFF, keeping at least $KEEP_MINIMUM_RUNS"
+
+          DELETED=0
+          INDEX=0
+          while read -r ID CREATED; do
+            [[ -z "$ID" ]] && continue
+            INDEX=$((INDEX + 1))
+            # the newest KEEP_MINIMUM_RUNS are never touched, however old they are
+            (( INDEX <= KEEP_MINIMUM_RUNS )) && continue
+            if [[ "$CREATED" < "$CUTOFF" ]]; then
+              if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$ID" 2>/dev/null; then
+                DELETED=$((DELETED + 1))
+              else
+                echo "::warning::could not delete run $ID"
+              fi
+            fi
+          done < /tmp/runs.txt
+          echo "Deleted $DELETED run(s)"
+
+      - name: Prune superseded cache entries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # The dl key no longer hashes CONFIG_FILE, so config edits stop minting a fresh
+          # 1.4GB entry each time - but the entries from before that change are still
+          # occupying the quota, and while they are, the ccache entry keeps being evicted.
+          #
+          # Keep the newest entry per cache group (ARM64-dl, ARM64-ccache, ARM64-feeds)
+          # regardless of age: a repo that builds once a month would otherwise lose its
+          # warm compiler cache to this step and never benefit from it.
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --paginate \
+            -q '[.actions_caches[]
+                 | .group = (.key | split("-") | .[0:2] | join("-"))]
+                | group_by(.group)
+                | map(sort_by(.created_at) | .[:-1])
+                | flatten
+                | .[] | "\(.id) \(.group) \(.size_in_bytes) \(.key)"' > /tmp/stale.txt
+
+          if [[ ! -s /tmp/stale.txt ]]; then
+            echo "No superseded cache entries"
+            exit 0
+          fi
+
+          FREED=0
+          while read -r ID GROUP SIZE KEY; do
+            [[ -z "$ID" ]] && continue
+            echo "Deleting #$ID [$GROUP] $KEY ($(( SIZE / 1024 / 1024 ))MB)"
+            if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$ID"; then
+              FREED=$((FREED + SIZE))
+            else
+              echo "::warning::could not delete cache #$ID"
+            fi
+          done < /tmp/stale.txt
+          echo "Freed $((FREED / 1024 / 1024))MB of cache storage"
