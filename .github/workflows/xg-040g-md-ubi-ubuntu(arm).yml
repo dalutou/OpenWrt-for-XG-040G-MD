@@ -79,28 +79,30 @@ jobs:
 
       # Must come after the clone: git clone refuses a non-empty openwrt/ directory.
       # Two separate entries, because the two caches fail for different reasons: dl/ is
-      # ~1.6GB and nearly config-independent (new tarballs just get added), while the
-      # compiler cache churns on every .config edit. Sharing one key re-downloads 1.6GB
+      # ~1.4GB and nearly config-independent (new tarballs just get added), while the
+      # compiler cache churns on every .config edit. Sharing one key re-downloads 1.4GB
       # whenever a package is toggled. Distinct prefixes also stop them evicting each
       # other out of the 10GB repository quota.
+      # Split restore/save rather than save-always, which GitHub deprecated as not
+      # working as intended; the save steps sit right after the work they capture.
       - name: Restore source downloads
-        uses: actions/cache@v6
+        id: restore-dl
+        uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
           key: ${{ runner.arch }}-dl-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE) }}
           restore-keys: ${{ runner.arch }}-dl-
-          save-always: true
 
       # rules.mk exports CCACHE_DIR to $(TOPDIR)/.ccache unless CONFIG_CCACHE_DIR is set,
       # so openwrt/.ccache is the one real location - the earlier staging_dir/*/ccache
       # guess is not written by anything and never contributed to the archive.
       - name: Restore compiler cache
-        uses: actions/cache@v6
+        id: restore-ccache
+        uses: actions/cache/restore@v6
         with:
           path: openwrt/.ccache
           key: ${{ runner.arch }}-ccache-${{ hashFiles('feeds.conf.default-main', env.CONFIG_FILE, 'patch/**') }}
           restore-keys: ${{ runner.arch }}-ccache-
-          save-always: true
 
       - name: Update & Install feeds
         working-directory: ./openwrt
@@ -213,6 +215,17 @@ jobs:
           # Remove small incomplete files <1KB
           find dl -size -1024c -delete
 
+      # Saved here rather than at the end of the job: a build that dies 50 minutes later
+      # in the compile step still keeps the downloads. !cancelled() lets the save run
+      # after a failed step, and an exact cache-hit is skipped because saving a key that
+      # already exists fails. The key comes from the restore step so the two cannot drift.
+      - name: Save source downloads
+        if: ${{ !cancelled() && steps.restore-dl.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/dl
+          key: ${{ steps.restore-dl.outputs.cache-primary-key }}
+
       - name: Compile OpenWrt firmware
         id: compile
         run: |
@@ -232,6 +245,15 @@ jobs:
             || CCACHE_DIR="$PWD/.ccache" ccache -s 2>/dev/null \
             || echo "no ccache binary found - CONFIG_CCACHE was probably dropped by defconfig"
           echo "status=success" >> $GITHUB_OUTPUT
+
+      # Partial results are worth keeping: if the build fails halfway, whatever ccache
+      # accumulated up to that point is saved and the next run starts from it.
+      - name: Save compiler cache
+        if: ${{ !cancelled() && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/.ccache
+          key: ${{ steps.restore-ccache.outputs.cache-primary-key }}
 
       # Not gated on UPLOAD_FIRMWARE on purpose: the release step below only checks
       # UPLOAD_RELEASE and reads $FIRMWARE, so skipping this left FIRMWARE empty and
